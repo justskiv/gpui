@@ -222,6 +222,33 @@ impl SubstitutionPairAnalyzer {
     }
 
     fn coverage_mask(&self, coverage: ttf_parser::opentype_layout::Coverage<'_>) -> u128 {
+        use ttf_parser::opentype_layout::Coverage;
+
+        // Coverage lookups are binary searches, so walk the coverage itself when it is smaller
+        // than the set of ASCII-derived glyphs.
+        let limit = self.glyph_to_ascii.len();
+        match coverage {
+            Coverage::Format1 { glyphs } if usize::from(glyphs.len()) < limit => {
+                return glyphs
+                    .into_iter()
+                    .fold(0, |mask, glyph| mask | self.glyph_mask(glyph));
+            }
+            Coverage::Format2 { records } => {
+                let covered = records.into_iter().try_fold(0usize, |total, record| {
+                    let total =
+                        total + usize::from(record.end.0.saturating_sub(record.start.0)) + 1;
+                    (total < limit).then_some(total)
+                });
+                if covered.is_some() {
+                    return records.into_iter().fold(0, |mask, record| {
+                        (record.start.0..=record.end.0).fold(mask, |mask, glyph| {
+                            mask | self.glyph_mask(ttf_parser::GlyphId(glyph))
+                        })
+                    });
+                }
+            }
+            Coverage::Format1 { .. } => {}
+        }
         self.glyph_to_ascii
             .iter()
             .fold(0u128, |mask, (&glyph, &bits)| {
@@ -233,20 +260,15 @@ impl SubstitutionPairAnalyzer {
             })
     }
 
-    fn class_mask(
+    fn class_masks(
         &self,
         classes: ttf_parser::opentype_layout::ClassDefinition<'_>,
-        target: u16,
-    ) -> u128 {
-        self.glyph_to_ascii
-            .iter()
-            .fold(0u128, |mask, (&glyph, &bits)| {
-                if classes.get(glyph) == target {
-                    mask | bits
-                } else {
-                    mask
-                }
-            })
+    ) -> FxHashMap<u16, u128> {
+        let mut masks: FxHashMap<u16, u128> = FxHashMap::default();
+        for (&glyph, &mask) in &self.glyph_to_ascii {
+            *masks.entry(classes.get(glyph)).or_insert(0) |= mask;
+        }
+        masks
     }
 
     fn propagate(&mut self, destination: ttf_parser::GlyphId, mask: u128) -> bool {
@@ -269,15 +291,16 @@ impl SubstitutionPairAnalyzer {
     ) -> Option<()> {
         use ttf_parser::{GlyphId, gsub::*};
 
-        let mut snapshot = Vec::new();
+        // Masks only grow and every substitution ORs its inputs into its output, so a pass
+        // only needs to revisit glyphs whose mask changed in the previous pass.
+        let mut snapshot: Vec<(GlyphId, u128)> = self
+            .glyph_to_ascii
+            .iter()
+            .map(|(&glyph, &mask)| (glyph, mask))
+            .collect();
+        let mut changed_glyphs = Vec::new();
         for _ in 0..64 {
-            let mut changed = false;
-            snapshot.clear();
-            snapshot.extend(
-                self.glyph_to_ascii
-                    .iter()
-                    .map(|(&glyph, &mask)| (glyph, mask)),
-            );
+            changed_glyphs.clear();
             for lookup_index in 0..gsub.lookups.len() {
                 let lookup = gsub.lookups.get(lookup_index)?;
                 for subtable_index in 0..lookup.subtables.len() {
@@ -291,7 +314,9 @@ impl SubstitutionPairAnalyzer {
                                     if coverage.get(glyph).is_some() {
                                         let destination =
                                             GlyphId(glyph.0.wrapping_add(delta as u16));
-                                        changed |= self.propagate(destination, mask);
+                                        if self.propagate(destination, mask) {
+                                            changed_glyphs.push(destination);
+                                        }
                                     }
                                 }
                             }
@@ -302,7 +327,9 @@ impl SubstitutionPairAnalyzer {
                                 for &(glyph, mask) in &snapshot {
                                     if let Some(index) = coverage.get(glyph) {
                                         let destination = substitutes.get(index)?;
-                                        changed |= self.propagate(destination, mask);
+                                        if self.propagate(destination, mask) {
+                                            changed_glyphs.push(destination);
+                                        }
                                     }
                                 }
                             }
@@ -312,7 +339,9 @@ impl SubstitutionPairAnalyzer {
                                 if let Some(index) = multiple.coverage.get(glyph) {
                                     let sequence = multiple.sequences.get(index)?;
                                     for destination in sequence.substitutes {
-                                        changed |= self.propagate(destination, mask);
+                                        if self.propagate(destination, mask) {
+                                            changed_glyphs.push(destination);
+                                        }
                                     }
                                 }
                             }
@@ -322,7 +351,9 @@ impl SubstitutionPairAnalyzer {
                                 if let Some(index) = alternate.coverage.get(glyph) {
                                     let set = alternate.alternate_sets.get(index)?;
                                     for destination in set.alternates {
-                                        changed |= self.propagate(destination, mask);
+                                        if self.propagate(destination, mask) {
+                                            changed_glyphs.push(destination);
+                                        }
                                     }
                                 }
                             }
@@ -346,7 +377,9 @@ impl SubstitutionPairAnalyzer {
                                         .fold(first, |acc, component| {
                                             acc | self.glyph_mask(component)
                                         });
-                                    changed |= self.propagate(ligature.glyph, combined);
+                                    if self.propagate(ligature.glyph, combined) {
+                                        changed_glyphs.push(ligature.glyph);
+                                    }
                                 }
                             }
                         }
@@ -354,7 +387,9 @@ impl SubstitutionPairAnalyzer {
                             for &(glyph, mask) in &snapshot {
                                 if let Some(index) = reverse.coverage.get(glyph) {
                                     let destination = reverse.substitutes.get(index)?;
-                                    changed |= self.propagate(destination, mask);
+                                    if self.propagate(destination, mask) {
+                                        changed_glyphs.push(destination);
+                                    }
                                 }
                             }
                         }
@@ -363,9 +398,17 @@ impl SubstitutionPairAnalyzer {
                     }
                 }
             }
-            if !changed {
+            if changed_glyphs.is_empty() {
                 return Some(());
             }
+            changed_glyphs.sort_unstable();
+            changed_glyphs.dedup();
+            snapshot.clear();
+            snapshot.extend(
+                changed_glyphs
+                    .iter()
+                    .map(|&glyph| (glyph, self.glyph_mask(glyph))),
+            );
         }
         None
     }
@@ -506,19 +549,17 @@ impl SubstitutionPairAnalyzer {
                 // Index explicitly instead of `sets.into_iter()`: OpenType class 0 (and any unused
                 // class) uses a NULL offset, which causes `LazyOffsetArray16`'s iterator to stop.
                 let coverage_mask = self.coverage_mask(coverage);
+                let class_masks = self.class_masks(classes);
+                let class_mask = |class: u16| class_masks.get(&class).copied().unwrap_or(0);
                 for first_class in 0..sets.len() {
                     let Some(set) = sets.get(first_class) else {
                         continue;
                     };
-                    let first_mask = coverage_mask & self.class_mask(classes, first_class);
+                    let first_mask = coverage_mask & class_mask(first_class);
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
                         let mut sequence = vec![first_mask];
-                        sequence.extend(
-                            rule.input
-                                .into_iter()
-                                .map(|class| self.class_mask(classes, class)),
-                        );
+                        sequence.extend(rule.input.into_iter().map(class_mask));
                         self.record_sequence(&sequence, skipped);
                     }
                 }
@@ -588,30 +629,25 @@ impl SubstitutionPairAnalyzer {
                 // Index explicitly so NULL class-set offsets (commonly class 0) do not terminate
                 // iteration early in `LazyOffsetArray16::into_iter()`.
                 let coverage_mask = self.coverage_mask(coverage);
+                let backtrack_masks = self.class_masks(backtrack_classes);
+                let input_masks = self.class_masks(input_classes);
+                let lookahead_masks = self.class_masks(lookahead_classes);
+                let backtrack_mask = |class: u16| backtrack_masks.get(&class).copied().unwrap_or(0);
+                let input_mask = |class: u16| input_masks.get(&class).copied().unwrap_or(0);
+                let lookahead_mask = |class: u16| lookahead_masks.get(&class).copied().unwrap_or(0);
                 for first_class in 0..sets.len() {
                     let Some(set) = sets.get(first_class) else {
                         continue;
                     };
-                    let first_mask = coverage_mask & self.class_mask(input_classes, first_class);
+                    let first_mask = coverage_mask & input_mask(first_class);
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
-                        let mut sequence: Vec<_> = rule
-                            .backtrack
-                            .into_iter()
-                            .map(|class| self.class_mask(backtrack_classes, class))
-                            .collect();
+                        let mut sequence: Vec<_> =
+                            rule.backtrack.into_iter().map(backtrack_mask).collect();
                         sequence.reverse();
                         sequence.push(first_mask);
-                        sequence.extend(
-                            rule.input
-                                .into_iter()
-                                .map(|class| self.class_mask(input_classes, class)),
-                        );
-                        sequence.extend(
-                            rule.lookahead
-                                .into_iter()
-                                .map(|class| self.class_mask(lookahead_classes, class)),
-                        );
+                        sequence.extend(rule.input.into_iter().map(input_mask));
+                        sequence.extend(rule.lookahead.into_iter().map(lookahead_mask));
                         self.record_sequence(&sequence, skipped);
                     }
                 }
