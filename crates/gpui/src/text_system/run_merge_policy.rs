@@ -208,6 +208,19 @@ impl SubstitutionPairAnalyzer {
             })
     }
 
+    fn first_masks_by_coverage_index(
+        &self,
+        coverage: ttf_parser::opentype_layout::Coverage<'_>,
+    ) -> FxHashMap<u16, u128> {
+        let mut masks: FxHashMap<u16, u128> = FxHashMap::default();
+        for (&glyph, &mask) in &self.glyph_to_ascii {
+            if let Some(index) = coverage.get(glyph) {
+                *masks.entry(index).or_insert(0) |= mask;
+            }
+        }
+        masks
+    }
+
     fn coverage_mask(&self, coverage: ttf_parser::opentype_layout::Coverage<'_>) -> u128 {
         self.glyph_to_ascii
             .iter()
@@ -376,13 +389,10 @@ impl SubstitutionPairAnalyzer {
                     | SubstitutionSubtable::Multiple(_)
                     | SubstitutionSubtable::Alternate(_) => {}
                     SubstitutionSubtable::Ligature(subtable) => {
-                        let mut entries = Vec::new();
-                        for (&glyph, &mask) in &self.glyph_to_ascii {
-                            if let Some(index) = subtable.coverage.get(glyph) {
-                                entries.push((mask, subtable.ligature_sets.get(index)?));
-                            }
-                        }
-                        for (first_mask, set) in entries {
+                        let first_masks = self.first_masks_by_coverage_index(subtable.coverage);
+                        for set_index in 0..subtable.ligature_sets.len() {
+                            let set = subtable.ligature_sets.get(set_index)?;
+                            let first_mask = first_masks.get(&set_index).copied().unwrap_or(0);
                             for ligature_index in 0..set.len() {
                                 let ligature = set.get(ligature_index)?;
                                 let mut sequence = vec![first_mask];
@@ -440,7 +450,7 @@ impl SubstitutionPairAnalyzer {
 
     fn record_pair(&mut self, left: u128, right: u128, skipped: u128) {
         self.mark_raw_pair(left, right);
-        if skipped != 0 && left != 0 && right != 0 {
+        if skipped != 0 {
             self.mark_raw_pair(left, skipped);
             self.mark_raw_pair(skipped, right);
             self.mark_raw_pair(skipped, skipped);
@@ -470,13 +480,12 @@ impl SubstitutionPairAnalyzer {
 
         match context {
             ContextLookup::Format1 { coverage, sets } => {
-                let mut entries = Vec::new();
-                for (&glyph, &mask) in &self.glyph_to_ascii {
-                    if let Some(index) = coverage.get(glyph) {
-                        entries.push((mask, sets.get(index)?));
-                    }
-                }
-                for (first_mask, set) in entries {
+                let first_masks = self.first_masks_by_coverage_index(coverage);
+                for set_index in 0..sets.len() {
+                    let Some(set) = sets.get(set_index) else {
+                        continue;
+                    };
+                    let first_mask = first_masks.get(&set_index).copied().unwrap_or(0);
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
                         let mut sequence = vec![first_mask];
@@ -502,9 +511,6 @@ impl SubstitutionPairAnalyzer {
                         continue;
                     };
                     let first_mask = coverage_mask & self.class_mask(classes, first_class);
-                    if first_mask == 0 {
-                        continue;
-                    }
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
                         let mut sequence = vec![first_mask];
@@ -543,13 +549,12 @@ impl SubstitutionPairAnalyzer {
 
         match chained {
             ChainedContextLookup::Format1 { coverage, sets } => {
-                let mut entries = Vec::new();
-                for (&glyph, &mask) in &self.glyph_to_ascii {
-                    if let Some(index) = coverage.get(glyph) {
-                        entries.push((mask, sets.get(index)?));
-                    }
-                }
-                for (first_mask, set) in entries {
+                let first_masks = self.first_masks_by_coverage_index(coverage);
+                for set_index in 0..sets.len() {
+                    let Some(set) = sets.get(set_index) else {
+                        continue;
+                    };
+                    let first_mask = first_masks.get(&set_index).copied().unwrap_or(0);
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
                         let mut sequence: Vec<_> = rule
@@ -588,9 +593,6 @@ impl SubstitutionPairAnalyzer {
                         continue;
                     };
                     let first_mask = coverage_mask & self.class_mask(input_classes, first_class);
-                    if first_mask == 0 {
-                        continue;
-                    }
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
                         let mut sequence: Vec<_> = rule
@@ -1333,6 +1335,87 @@ mod tests {
         assert!(!can_merge_runs_at("wxy", 1, &policy));
         assert!(!can_merge_runs_at("wxy", 2, &policy));
         assert!(can_merge_runs_at("ac", 1, &policy));
+    }
+
+    fn push_u16s(buffer: &mut Vec<u8>, values: &[u16]) {
+        for value in values {
+            buffer.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    /// A GSUB v1.0 table with empty script and feature lists and a single lookup holding
+    /// `subtable`.
+    fn gsub_with_single_lookup(lookup_type: u16, lookup_flags: u16, subtable: &[u8]) -> Vec<u8> {
+        let mut gsub = Vec::new();
+        push_u16s(&mut gsub, &[1, 0]); // version 1.0
+        push_u16s(&mut gsub, &[10, 12, 14]); // ScriptList, FeatureList, LookupList offsets
+        push_u16s(&mut gsub, &[0, 0]); // empty ScriptList and FeatureList
+        push_u16s(&mut gsub, &[1, 4]); // LookupList: 1 lookup at offset 4
+        push_u16s(&mut gsub, &[lookup_type, lookup_flags, 1, 8]); // 1 subtable at offset 8
+        gsub.extend_from_slice(subtable);
+        gsub
+    }
+
+    #[test]
+    fn ligature_starting_with_a_non_ascii_glyph_splits_between_its_ascii_components() {
+        let plex_bytes =
+            include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        let plex_face = ttf_parser::Face::parse(plex_bytes, 0).unwrap();
+        let glyph = |character| plex_face.glyph_index(character).unwrap().0;
+
+        // LigatureSubstFormat1: `é a b` -> `z`.
+        let mut ligature_subtable = Vec::new();
+        push_u16s(&mut ligature_subtable, &[1, 8, 1, 14]); // coverage at 8, 1 set at 14
+        push_u16s(&mut ligature_subtable, &[1, 1, glyph('é')]); // Coverage Format 1: [é]
+        push_u16s(&mut ligature_subtable, &[1, 4]); // LigatureSet: 1 ligature at 4
+        push_u16s(
+            &mut ligature_subtable,
+            &[glyph('z'), 3, glyph('a'), glyph('b')], // Ligature: z from 3 components
+        );
+        let platform = RecordingTextSystem::default().with_font_data(plex_bytes);
+        platform.set_font_table_override(
+            FontTableTag(*b"GSUB"),
+            gsub_with_single_lookup(4, 0, &ligature_subtable),
+        );
+
+        let policy = compute_run_merge_policy(&platform, FontId(1));
+        assert!(matches!(policy, RunMergePolicy::ExactAsciiPairs(_)));
+        // Shaped together, "éab" forms the ligature across `a | b`; split there, it can't.
+        assert!(is_printable_ascii_boundary("éab", 3));
+        assert!(!can_merge_runs_at("éab", 3, &policy));
+    }
+
+    #[test]
+    fn mark_skipped_after_a_non_ascii_rule_glyph_splits_from_the_next_ascii_glyph() {
+        let plex_bytes =
+            include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        let plex_face = ttf_parser::Face::parse(plex_bytes, 0).unwrap();
+        let glyph = |character| plex_face.glyph_index(character).unwrap().0;
+
+        let mut gdef = Vec::new();
+        push_u16s(&mut gdef, &[1, 0]); // version 1.0
+        push_u16s(&mut gdef, &[12, 0, 0, 0]); // GlyphClassDef at 12, no other subtables
+        push_u16s(&mut gdef, &[2, 1, glyph('`'), glyph('`'), 3]); // '`' is a mark (class 3)
+
+        // SequenceContextFormat3 matching [é, a].
+        let mut context_subtable = Vec::new();
+        push_u16s(&mut context_subtable, &[3, 2, 0, 10, 16]); // 2 coverages at 10 and 16
+        push_u16s(&mut context_subtable, &[1, 1, glyph('é')]); // Coverage Format 1: [é]
+        push_u16s(&mut context_subtable, &[1, 1, glyph('a')]); // Coverage Format 1: [a]
+
+        const IGNORE_MARKS: u16 = 0x0008;
+        let platform = RecordingTextSystem::default().with_font_data(plex_bytes);
+        platform.set_font_table_override(FontTableTag(*b"GDEF"), gdef);
+        platform.set_font_table_override(
+            FontTableTag(*b"GSUB"),
+            gsub_with_single_lookup(5, IGNORE_MARKS, &context_subtable),
+        );
+
+        let policy = compute_run_merge_policy(&platform, FontId(1));
+        assert!(matches!(policy, RunMergePolicy::ExactAsciiPairs(_)));
+        // Shaped together, "é`a" matches [é, a] by skipping the mark; split at "` | a", it can't.
+        assert!(is_printable_ascii_boundary("é`a", 3));
+        assert!(!can_merge_runs_at("é`a", 3, &policy));
     }
 
     #[test]
