@@ -1020,13 +1020,11 @@ impl WindowTextSystem {
 
         let mut run_start = 0;
         for run in runs.iter() {
-            // Background changes count too: a ligature glyph spanning the boundary would be
-            // painted entirely with the first character's background.
+            // Background colors don't affect glyphs, so they don't split font runs.
             let decoration_changed = if let Some(last_run) = last_run
                 && last_run.color == run.color
                 && last_run.underline == run.underline
                 && last_run.strikethrough == run.strikethrough
-                && last_run.background_color == run.background_color
             {
                 false
             } else {
@@ -1711,7 +1709,7 @@ pub(crate) mod font_resolution_tests {
     }
 
     #[test]
-    fn background_color_changes_split_font_runs_only_at_interacting_pairs() {
+    fn background_color_changes_split_shape_text_font_runs_only_at_interacting_pairs() {
         let lilex = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
         let platform = Arc::new(RecordingTextSystem::default().with_font_data(lilex));
         let text_system = Arc::new(TextSystem::new(platform.clone()));
@@ -1728,25 +1726,32 @@ pub(crate) mod font_resolution_tests {
                 .collect::<Vec<_>>()
         };
 
-        // `- | >` can form the arrow ligature, so the background change there splits, while
-        // `> | b` cannot interact and merges.
+        // `- | >` can form the arrow ligature, so `shape_text` splits at the background change
+        // there, while `> | b` cannot interact and merges.
         let text = "a->b";
         let runs = background_runs(&[(2, None), (1, Some(crate::red())), (1, None)]);
-        window_text_system.layout_line(text, px(14.), &runs, None);
-        assert_eq!(platform.last_font_run_lengths(), vec![2, 2]);
         let wrapped = window_text_system
             .shape_text(text.into(), px(14.), &runs, None, None)
             .unwrap();
         assert_eq!(platform.last_font_run_lengths(), vec![2, 2]);
         assert_eq!(wrapped[0].decoration_runs.len(), 3);
 
-        // Without font tables (`RunMergePolicy::None`) a background change always splits.
+        // `layout_line` never splits on background changes.
+        window_text_system.layout_line(text, px(14.), &runs, None);
+        assert_eq!(platform.last_font_run_lengths(), vec![4]);
+
+        // Without font tables (`RunMergePolicy::None`), `shape_text` splits at every background
+        // change, while `layout_line` still doesn't.
         let no_tables_platform = Arc::new(RecordingTextSystem::default());
         let no_tables_system =
             WindowTextSystem::new(Arc::new(TextSystem::new(no_tables_platform.clone())));
         let runs = background_runs(&[(2, None), (3, Some(crate::red()))]);
-        no_tables_system.layout_line("hello", px(14.), &runs, None);
+        no_tables_system
+            .shape_text("hello".into(), px(14.), &runs, None, None)
+            .unwrap();
         assert_eq!(no_tables_platform.last_font_run_lengths(), vec![2, 3]);
+        no_tables_system.layout_line("hello", px(14.), &runs, None);
+        assert_eq!(no_tables_platform.last_font_run_lengths(), vec![5]);
     }
 }
 
