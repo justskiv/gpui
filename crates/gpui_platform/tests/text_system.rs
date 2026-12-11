@@ -6,7 +6,7 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    Font, FontFeatures, FontId, FontRun, FontWeight, GlyphId, LineLayout, Pixels,
+    Font, FontFallbacks, FontFeatures, FontId, FontRun, FontWeight, GlyphId, LineLayout, Pixels,
     PlatformTextSystem, RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem,
     font, px,
 };
@@ -17,6 +17,12 @@ const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
+/// Covers "A" and "m" but not "b", with ascent 800 and descent 200 at 1000 units per em.
+const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+/// Both faces cover "m"; only Bold covers "x".
+const FALLBACK_REGULAR: &[u8] =
+    include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
+const FALLBACK_BOLD: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Bold.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,6 +491,112 @@ fn opentype_features_apply_by_default_or_on_request() -> Result<()> {
         mismatches.join("\n")
     );
     Ok(())
+}
+
+#[test]
+fn fallback_fonts_shape_characters_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+        ..font("GpuiTestColor")
+    })?;
+    let lilex_id = text_system.font_id(&font("Lilex"))?;
+
+    let layout = text_system.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    assert_eq!(font_at(&layout, 0), Some(font_id));
+    assert_eq!(font_at(&layout, 1), Some(lilex_id));
+    Ok(())
+}
+
+#[test]
+fn fallback_fonts_shape_characters_only_some_of_their_faces_cover() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(VARIABLE_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+        ..font("GpuiTestVariable")
+    })?;
+    let fallback_bold_id = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestFallback")
+    })?;
+
+    let layout = text_system.layout_line("bx", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    assert_eq!(font_at(&layout, 0), Some(font_id));
+    assert_eq!(font_at(&layout, 1), Some(fallback_bold_id));
+    Ok(())
+}
+
+#[test]
+fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
+    let lilex_id = text_system.font_id(&font("Lilex"))?;
+    let font_size = px(20.);
+
+    for primary in [
+        Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..font("GpuiTestColor")
+        },
+        font("GpuiTestColor"),
+    ] {
+        let primary_id = text_system.font_id(&primary)?;
+        for text in ["Am", "Amb", "A\u{2029}b", "A\u{1c}b"] {
+            let layout = text_system.layout_line(
+                text,
+                font_size,
+                &[FontRun {
+                    font_id: primary_id,
+                    len: text.len(),
+                }],
+            );
+            assert_eq!(
+                (layout.ascent, layout.descent),
+                (px(16.), px(4.)),
+                "{text:?} in {primary:?}"
+            );
+        }
+    }
+
+    let primary_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let layout = text_system.layout_line(
+        "Amb",
+        font_size,
+        &[
+            FontRun {
+                font_id: primary_id,
+                len: 2,
+            },
+            FontRun {
+                font_id: lilex_id,
+                len: 1,
+            },
+        ],
+    );
+    assert_eq!(
+        (layout.ascent, layout.descent),
+        (px(20.5), px(5.5)),
+        "a run in a taller font the caller asked for counts towards the line"
+    );
+    Ok(())
+}
+
+/// The font of the run holding the glyph for the character at `index`.
+fn font_at(layout: &LineLayout, index: usize) -> Option<FontId> {
+    layout
+        .runs
+        .iter()
+        .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))
+        .map(|run| run.font_id)
 }
 
 /// A shaped letter's glyph and advance, to tell whether a feature changed it.
